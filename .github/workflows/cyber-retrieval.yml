@@ -1,0 +1,104 @@
+name: Cyber Retrieval CI
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Classify retrieval changes
+    runs-on: ubuntu-latest
+    outputs:
+      affected: ${{ steps.diff.outputs.affected }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          CANDIDATE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          affected=false
+          if git diff --quiet "$BASE_SHA" "$CANDIDATE_SHA" -- backend/ docker-compose.yml .github/workflows/cyber-retrieval.yml; then
+            :
+          else
+            code=$?
+            if [[ "$code" -ne 1 ]]; then
+              exit "$code"
+            fi
+            affected=true
+          fi
+          echo "affected=$affected" >> "$GITHUB_OUTPUT"
+
+  retrieval:
+    name: Run local Gemma retrieval
+    needs: changes
+    if: needs.changes.outputs.affected == 'true' && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Windows, cyber-retrieval-ephemeral]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run reviewed retrieval gate
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          CANDIDATE_SHA: ${{ github.sha }}
+          LEXIA_CI_ROOT: ${{ vars.LEXIA_CI_ROOT }}
+          LEXIA_CI_PYTHON: ${{ vars.LEXIA_CI_PYTHON }}
+          LEXIA_CI_DATA: ${{ vars.LEXIA_CI_DATA }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($setting in @($env:LEXIA_CI_ROOT, $env:LEXIA_CI_PYTHON, $env:LEXIA_CI_DATA)) {
+            if (!$setting -or !(Test-Path -LiteralPath $setting)) {
+              throw 'The disposable Cyber retrieval runner is missing its LexIA configuration.'
+            }
+          }
+          $runner = Join-Path $env:LEXIA_CI_ROOT 'tools/run_plan_ci.py'
+          $runtime = Join-Path $env:RUNNER_TEMP ("lexia-retrieval-" + [guid]::NewGuid().ToString('N'))
+          Push-Location -LiteralPath $env:LEXIA_CI_ROOT
+          try {
+            & $env:LEXIA_CI_PYTHON $runner retrieval $env:GITHUB_WORKSPACE --data-dir $env:LEXIA_CI_DATA --runtime $runtime --base $env:BASE_SHA --head $env:CANDIDATE_SHA
+            exit $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
+
+  gate:
+    name: Cyber retrieval gate
+    runs-on: ubuntu-latest
+    needs: [changes, retrieval]
+    if: always()
+    steps:
+      - name: Require a passing retrieval result for affected changes
+        shell: bash
+        env:
+          CHANGE_RESULT: ${{ needs.changes.result }}
+          AFFECTED: ${{ needs.changes.outputs.affected }}
+          RETRIEVAL_RESULT: ${{ needs.retrieval.result }}
+        run: |
+          if [[ "$CHANGE_RESULT" != success ]]; then
+            echo "::error::Could not classify the pull request changes."
+            exit 1
+          fi
+          case "$AFFECTED:$RETRIEVAL_RESULT" in
+            true:success|false:skipped) exit 0 ;;
+            *) echo "::error::The required local Gemma retrieval run did not pass."; exit 1 ;;
+          esac
+
